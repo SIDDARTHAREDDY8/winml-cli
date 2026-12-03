@@ -298,6 +298,57 @@ class ORTGraphPipeConfig(PipeConfig):
 # =============================================================================
 
 
+# ONNX Runtime cannot serialize a model that contains nodes compiled by an
+# execution provider (upstream microsoft/onnxruntime#12804). When
+# optimized_model_filepath is set, creating an InferenceSession with a
+# compiling EP (for example QNN/NPU or OpenVINO/NPU) fails with:
+#   "Unable to serialize model as it contains compiled nodes. ..."
+# The graph pipe detects that failure and reports an actionable error
+# instead of surfacing the raw ORT message.
+_COMPILED_NODES_ERROR_MARKER = "compiled nodes"
+
+
+def _is_compiled_nodes_error(error: Exception) -> bool:
+    """Check whether an ORT failure is the compiled-nodes serialization limit.
+
+    Args:
+        error: Exception raised while creating the ORT session.
+
+    Returns:
+        True when the error text reports that the model contains compiled
+        nodes, which ORT cannot serialize.
+    """
+    return _COMPILED_NODES_ERROR_MARKER in str(error).lower()
+
+
+def _compiled_nodes_error_message(config: ORTGraphPipeConfig) -> str:
+    """Build the actionable error for the compiled-nodes serialization limit.
+
+    The optimized model cannot be saved when the requested execution
+    provider compiles graph nodes, so the message tells the user how to
+    proceed instead of only repeating the ORT failure. The pass is not
+    silently disabled: the command still fails, with guidance.
+
+    Args:
+        config: Graph pipe configuration, carrying the requested EP/device.
+
+    Returns:
+        Actionable error message naming the target and the workaround.
+    """
+    if config.ep_device is not None:
+        target = f"{config.ep_device.device.ep_name} on {config.ep_device.device.device_type}"
+    else:
+        target = "the requested execution provider"
+    return (
+        f"ONNX Runtime cannot save the optimized model because {target} "
+        "compiled graph nodes, and ONNX Runtime cannot serialize a model "
+        "containing compiled nodes (microsoft/onnxruntime#12804). "
+        "Re-run with --disable-ort-graph-optimization to skip the ONNX "
+        "Runtime graph optimization pass, or optimize without a compiling "
+        "execution provider and compile for the target device separately."
+    )
+
+
 class ORTGraphPipe(BasePipe[ORTGraphPipeConfig]):
     """Graph optimization pipe using ORT SessionOptions.
 
@@ -672,6 +723,16 @@ class ORTGraphPipe(BasePipe[ORTGraphPipeConfig]):
                 else:
                     session = ort.InferenceSession(str(input_file), sess_opts)
             except Exception as e:
+                if _is_compiled_nodes_error(e):
+                    raise OptimizationError(
+                        _compiled_nodes_error_message(config),
+                        pipe_name=self.name,
+                        model_info={
+                            "optimization_level": config.optimization_level,
+                            "disabled_count": len(config.disabled_optimizers),
+                        },
+                        cause=e,
+                    ) from e
                 raise OptimizationError(
                     f"ONNX Runtime optimization failed: {e}",
                     pipe_name=self.name,

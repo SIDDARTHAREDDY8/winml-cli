@@ -32,6 +32,7 @@ from winml.modelkit.optim.pipes import (
     ORTGraphPipeConfig,
     PipeConfig,
 )
+from winml.modelkit.optim.pipes.graph import _is_compiled_nodes_error
 
 
 # =============================================================================
@@ -189,6 +190,91 @@ class TestORTGraphPipeConfigInit:
         ):
             inference_session.return_value.get_providers.return_value = ["CPUExecutionProvider"]
             ORTGraphPipe().process(model, config)
+
+    def test_process_reports_compiled_nodes_error_actionably(self) -> None:
+        """Compiled-nodes failures name the EP and suggest the workaround.
+
+        ONNX Runtime cannot serialize a model containing nodes compiled by
+        an execution provider (microsoft/onnxruntime#12804). With
+        optimized_model_filepath set, a session with a compiling EP
+        (QNN/NPU, OpenVINO/NPU) fails; see microsoft/winml-cli#1447.
+        The pipe must surface an actionable error instead of the raw
+        ORT message.
+        """
+        model = MagicMock()
+        ep_device = MagicMock()
+        ep_device.device.ep_name = "QNNExecutionProvider"
+        ep_device.device.device_type = "NPU"
+        session_options = MagicMock()
+        config = ORTGraphPipeConfig(ep_device=ep_device)
+        ort_error = Exception(
+            "[ONNXRuntimeError] : 1 : FAIL : Unable to serialize model as it "
+            "contains compiled nodes. Please disable any execution providers "
+            "which generate compiled nodes."
+        )
+
+        with (
+            patch("onnxruntime.SessionOptions", return_value=session_options),
+            patch("onnxruntime.InferenceSession", side_effect=ort_error),
+            patch("winml.modelkit.optim.pipes.graph.save_onnx"),
+            patch("winml.modelkit.session.lookup_device_spec", return_value=None),
+            pytest.raises(OptimizationError) as exc_info,
+        ):
+            ORTGraphPipe().process(model, config)
+
+        message = str(exc_info.value)
+        assert "QNNExecutionProvider on NPU" in message
+        assert "--disable-ort-graph-optimization" in message
+        assert "onnxruntime#12804" in message
+        assert "ONNX Runtime optimization failed" not in message
+        assert exc_info.value.pipe_name == "ort_graph"
+        assert exc_info.value.cause is ort_error
+
+    def test_process_compiled_nodes_error_without_ep_device(self) -> None:
+        """The actionable error stays generic when no EP device is set."""
+        model = MagicMock()
+        session_options = MagicMock()
+        config = ORTGraphPipeConfig()
+        ort_error = Exception("Unable to serialize model as it contains compiled nodes.")
+
+        with (
+            patch("onnxruntime.SessionOptions", return_value=session_options),
+            patch("onnxruntime.InferenceSession", side_effect=ort_error),
+            patch("winml.modelkit.optim.pipes.graph.save_onnx"),
+            pytest.raises(OptimizationError) as exc_info,
+        ):
+            ORTGraphPipe().process(model, config)
+
+        message = str(exc_info.value)
+        assert "the requested execution provider" in message
+        assert "--disable-ort-graph-optimization" in message
+        assert exc_info.value.cause is ort_error
+
+    def test_process_other_ort_errors_stay_generic(self) -> None:
+        """Non-compiled-nodes session failures keep the generic message."""
+        model = MagicMock()
+        session_options = MagicMock()
+        config = ORTGraphPipeConfig()
+        ort_error = Exception("Failed to load model: unexpected tensor shape")
+
+        with (
+            patch("onnxruntime.SessionOptions", return_value=session_options),
+            patch("onnxruntime.InferenceSession", side_effect=ort_error),
+            patch("winml.modelkit.optim.pipes.graph.save_onnx"),
+            pytest.raises(OptimizationError, match="ONNX Runtime optimization failed"),
+        ):
+            ORTGraphPipe().process(model, config)
+
+    def test_is_compiled_nodes_error_detection(self) -> None:
+        """Detection matches the ORT wording and rejects other failures."""
+        assert _is_compiled_nodes_error(
+            Exception(
+                "[ONNXRuntimeError] : 1 : FAIL : Unable to serialize model as "
+                "it contains compiled nodes."
+            )
+        )
+        assert not _is_compiled_nodes_error(Exception("Failed to load model"))
+        assert not _is_compiled_nodes_error(Exception(""))
 
     def test_always_disabled_optimizers(self) -> None:
         """AttentionFusion and EmbedLayerNormFusion are ALWAYS disabled.
